@@ -11,9 +11,9 @@ on:
         type: boolean
         default: true
       embed_audio:
-        description: "دمج الصوت داخل الـ APK (حجم كبير). أوقفه للحصول على APK خفيف + حزمة ZIP منفصلة"
+        description: "دمج الصوت داخل الـ APK (حجم ~320MB وقد يفشل تثبيته). الافتراضي: APK خفيف + حزمة ZIP تُستورد من الإعدادات"
         type: boolean
-        default: true
+        default: false
       signed_release:
         description: "بناء Release موقّع بأسرار GitHub (وإلا Debug بالمفتاح الثابت app/debug.keystore)"
         type: boolean
@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 120
     env:
       WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
-      EMBED_AUDIO: ${{ github.event_name == 'push' || inputs.embed_audio }}
+      EMBED_AUDIO: ${{ github.event_name != 'push' && inputs.embed_audio }}
       SIGNED_RELEASE: ${{ github.event_name != 'push' && inputs.signed_release }}
       PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish_release }}
 
@@ -160,6 +160,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          # رقم إصدار متصاعد: يمنع رفض التثبيت كـ "تخفيض إصدار"
+          echo "VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "رقم الإصدار (versionCode) = $((100 + GITHUB_RUN_NUMBER))"
           if [ "$SIGNED_RELEASE" = "true" ] && [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             {
@@ -201,6 +204,18 @@ jobs:
           ls -lh "$APK_PATH"
           echo "---- apksigner verify ----"
           "$BT/apksigner" verify --verbose --print-certs "$APK_PATH"
+          echo "---- بصمة التوقيع ----"
+          FP_APK=$("$BT/apksigner" verify --print-certs "$APK_PATH" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          echo "بصمة SHA-256 للـ APK: $FP_APK"
+          if [ "$BUILD_TASK" = ":app:assembleDebug" ]; then
+            FP_KS=$(keytool -list -v -keystore app/debug.keystore -storepass android 2>/dev/null | grep -m1 'SHA256:' | awk '{print $2}' | tr -d ':' | tr 'A-F' 'a-f')
+            echo "بصمة app/debug.keystore:  $FP_KS"
+            if [ -z "$FP_KS" ] || [ "$FP_APK" != "$FP_KS" ]; then
+              echo "::error::الـ APK لم يُوقَّع بمفتاح app/debug.keystore الثابت — سيفشل تثبيته فوق نسخة سابقة"
+              exit 1
+            fi
+          fi
+          printf '### بصمة التوقيع\n`%s`\nقارنها بين البناءات: أي اختلاف = فشل التثبيت فوق النسخة القديمة.\n' "$FP_APK" >> "$GITHUB_STEP_SUMMARY"
           echo "---- zipalign -c ----"
           "$BT/zipalign" -c -v 4 "$APK_PATH" | tail -3
           echo "---- aapt badging ----"
