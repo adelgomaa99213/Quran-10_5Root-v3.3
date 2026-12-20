@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       with_audio:
-        description: "تضمين الصوت الكامل (6236 ملفاً) — يأخذ وقتاً طويلاً أول مرة"
+        description: "تحميل الصوت (6236 ملفاً) وتجهيز حزمة QuranAudio-Husary.zip — يأخذ وقتاً طويلاً أول مرة"
         type: boolean
         default: true
+      embed_audio:
+        description: "دمج الصوت داخل الـ APK (~320MB وقد يفشل تثبيته). الافتراضي: APK خفيف + حزمة ZIP تُستورد من إعدادات التطبيق"
+        type: boolean
+        default: false
 
 # contents: write مطلوب لإنشاء/تحديث GitHub Release ورفع الـ APK إليه
 permissions:
@@ -25,6 +29,7 @@ jobs:
     timeout-minutes: 240
     env:
       WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+      EMBED_AUDIO: ${{ github.event_name != 'push' && inputs.embed_audio }}
 
     steps:
       - name: 1. سحب المستودع
@@ -140,6 +145,17 @@ jobs:
             exit 1
           fi
 
+      # الصوت لا يُدمج في الـ APK افتراضياً: حجم ~320MB يعيق التثبيت. يُضغط في ZIP منفصل يستورده التطبيق من الإعدادات
+      - name: 9ب. تجهيز حزمة الصوت (ZIP) وإخراج الصوت من الـ APK
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          (cd app/src/main/assets/audio && zip -q -0 -r "$GITHUB_WORKSPACE/QuranAudio-Husary.zip" . -i '*.opus')
+          ls -lh QuranAudio-Husary.zip
+          if [ "$EMBED_AUDIO" != "true" ]; then
+            rm -f app/src/main/assets/audio/*.opus
+            echo "الصوت أُخرج من الـ APK — سيُبنى خفيفاً"
+          fi
+
       - name: 10. تجهيز Android SDK (API 36)
         uses: android-actions/setup-android@v3
         with:
@@ -211,9 +227,14 @@ jobs:
           sha256sum "$APK_NAME" | tee "$APK_NAME.sha256"
           ls -lh "$APK_NAME"
 
-      - name: 17. التأكد أن الصوت داخل الـ APK
-        if: env.WITH_AUDIO == 'true'
+      - name: 17. فحص حجم الـ APK ومحتوى الصوت
         run: |
+          SZ=$(stat -c %s "$APK_NAME")
+          echo "حجم الـ APK: $SZ بايت"
+          if [ "$EMBED_AUDIO" != "true" ] && [ "$SZ" -gt 80000000 ]; then
+            echo "::error::الـ APK كبير ($SZ) رغم عدم دمج الصوت"; exit 1
+          fi
+          if [ "$WITH_AUDIO" != "true" ] || [ "$EMBED_AUDIO" != "true" ]; then exit 0; fi
           N=$(unzip -l "$APK_NAME" | grep -c 'assets/audio/.*\.opus' || true)
           echo "opus داخل APK: $N"
           if [ "$N" -lt 6174 ]; then echo "::error::الصوت لم يُضمَّن في الـ APK ($N ملفاً)."; exit 1; fi
@@ -224,6 +245,7 @@ jobs:
             echo "القرآن الكريم — الإصدار $VERSION_NAME_VALUE (كود $VERSION_CODE_VALUE)"
             echo
             echo "- ملف مُوقّع بمفتاح الإصدار، يدعم الاستئناف عند انقطاع التحميل (HTTP Range)."
+            echo "- الصوت: حمّل QuranAudio-Husary.zip ثم الإعدادات ▸ التلاوة ▸ استيراد حزمة الصوت."
             echo "- SHA-256:"
             echo '```'
             cat "$APK_NAME.sha256"
@@ -240,9 +262,10 @@ jobs:
           files: |
             ${{ env.APK_NAME }}
             ${{ env.APK_NAME }}.sha256
+            QuranAudio-Husary.zip
           overwrite_files: true
           make_latest: true
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
 
       # نسخة احتياطية: بلا ضغط (الـ APK مضغوط أصلاً فالضغط مضيعة للوقت)
       - name: 20. رفع نسخة احتياطية (Artifact)
@@ -250,5 +273,14 @@ jobs:
         with:
           name: Al-Firdaws-Quran-v${{ env.VERSION_NAME_VALUE }}
           path: ${{ env.APK_NAME }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: 21. رفع حزمة الصوت (Artifact، بلا ضغط إضافي)
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranAudio-Husary-Pack
+          path: QuranAudio-Husary.zip
           compression-level: 0
           if-no-files-found: error
